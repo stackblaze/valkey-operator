@@ -219,12 +219,33 @@ func (g *RuleEngine) isConfigChanged(ctx context.Context, inst types.FailoverIns
 	}
 
 	if inst.Monitor().Policy() == v1.SentinelFailoverPolicy {
+		// Sentinels added to a running instance (arch replica -> failover) don't
+		// exist yet: create them first. Configuring them can only fail until then,
+		// and requeueing on that error never reaches EnsureResource.
+		if ret := g.isSentinelMissing(ctx, inst, logger); ret != nil {
+			return ret
+		}
 		// HACK: check and update sentinel monitor config
 		// here check and updated sentinel monitor config directly
 		if err := inst.Monitor().UpdateConfig(ctx, inst.Definition().Spec.Sentinel.MonitorConfig); err != nil {
 			logger.Error(err, "failed to update sentinel monitor config")
 			return actor.RequeueWithError(err)
 		}
+	}
+	return nil
+}
+
+// isSentinelMissing asks for EnsureResource when the instance owns its Sentinel
+// but the Sentinel resource has not been created.
+func (g *RuleEngine) isSentinelMissing(ctx context.Context, inst types.FailoverInstance, logger logr.Logger) *actor.ActorResult {
+	if !inst.IsBindedSentinel() {
+		return nil
+	}
+	if _, err := g.client.GetSentinel(ctx, inst.GetNamespace(), inst.GetName()); errors.IsNotFound(err) {
+		logger.Info("sentinel not created yet")
+		return actor.NewResult(CommandEnsureResource)
+	} else if err != nil {
+		return actor.RequeueWithError(err)
 	}
 	return nil
 }
